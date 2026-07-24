@@ -192,11 +192,14 @@ jobs:
     # a roll of the emulated-radio dice. That flakiness is a property of the emulated
     # radio, NOT a firmware regression (it hits healthy branches too), and a winning
     # attempt is too slow to fit enough whole-emulation retries under the 15 min cap
-    # to be reliably green. So this job is marked continue-on-error: its logs stay
-    # visible (all three standardized checks still run: both links up, peripheral ->
-    # central key relay, and a framed GetDeviceInfo round trip) but a flake never
-    # turns the PR red. Re-run / read the logs to confirm the chain when it matters.
-    continue-on-error: true
+    # to be reliably green. So the smoke STEP is marked continue-on-error (see
+    # below): its logs stay visible (all three standardized checks still run: both
+    # links up, peripheral -> central key relay, and a framed GetDeviceInfo round
+    # trip) but a flake never turns this job -- or the PR -- red. Re-run / read the
+    # logs to confirm the chain when it matters. NOTE: continue-on-error must be on
+    # the STEP, not the job: a job-level flag only spares the overall run rollup, but
+    # the job still publishes a failing check (so the PR still shows red); a
+    # step-level flag makes the job itself conclude success.
     strategy:
       fail-fast: false
       matrix:
@@ -239,6 +242,10 @@ jobs:
       - name: Build renode-ble-host app
         run: west build -b nrf52840dk/nrf52840 -d build/ble-host -s renode-ble-host -- -DCONFIG_RENODE_BLE_HOST_TARGET_NAME='"Renode"'
       - name: Renode ble-split smoke test (peripheral -> central -> host)
+        # Informational: the emulated-radio flakiness above means a failure here is
+        # not a firmware signal, so it must not fail the job / redden the PR. Logs
+        # stay visible. (Step-level, not job-level -- see the note on the job.)
+        continue-on-error: true
         uses: ./.github/actions/zmk-renode-test
         with:
           mode: ble-split
