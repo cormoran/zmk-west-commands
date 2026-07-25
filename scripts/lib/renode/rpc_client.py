@@ -186,6 +186,8 @@ class BleRpcBridge:
     # Backstop for a byte lost anyway: the host app reports a malformed line
     # BEFORE writing anything to GATT, so re-sending is always safe.
     MAX_RESENDS = 3
+    # How long wait_ready() spends swallowing S6's own round trip.
+    S6_DRAIN_TIMEOUT = 120.0
 
     def __init__(self, host: str = "127.0.0.1", port: int = 3464, connect_timeout: float = 30.0):
         self.host = host
@@ -287,11 +289,14 @@ class BleRpcBridge:
                 break
         else:
             raise TimeoutError("renode-ble-host never reported BRIDGE:READY")
-        # S6's own round trip lands on this channel too; consume it (best effort
-        # -- a bridge-only host that skipped S6 simply times out here).
+        # S6's own round trip lands on this channel too; consume it. Best effort
+        # on a short budget of its own -- a host that skipped S6, or a lost
+        # indication, must not burn the caller's whole remaining pairing budget.
         self._chunks.clear()
         try:
-            self.read_frame(timeout=max(5.0, deadline - time.monotonic()))
+            self.read_frame(
+                timeout=min(self.S6_DRAIN_TIMEOUT, max(5.0, deadline - time.monotonic()))
+            )
         except BridgeError:
             pass
         self._chunks.clear()
