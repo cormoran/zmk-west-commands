@@ -309,8 +309,14 @@ static void bridge_write_cb(struct bt_conn *conn, uint8_t err, struct bt_gatt_wr
 {
 	bridge_write_busy = false;
 	if (err) {
+		/* Carry the ATT error code across, not just "it failed" -- 0x05/0x0f
+		 * (insufficient authentication/encryption) mean the link lost its
+		 * security, which is a very different story from 0x0e (unlikely). */
+		char line[] = "BRIDGE:WRITE-ERR att=0x00";
+		line[sizeof(line) - 3] = bridge_hex_digits[(err >> 4) & 0xf];
+		line[sizeof(line) - 2] = bridge_hex_digits[err & 0xf];
 		printk("STAGE:S7-BRIDGE-WRITE FAIL att_err=0x%02x\n", err);
-		bridge_print("BRIDGE:WRITE-ERR att");
+		bridge_print(line);
 	} else {
 		bridge_print("BRIDGE:WRITE-OK");
 	}
