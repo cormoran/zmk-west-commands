@@ -354,6 +354,8 @@ static void bridge_handle_line(void)
 		return; /* keep-alive / stray CR */
 	}
 	if (bridge_line_overflow || (nibbles & 1) || nibbles / 2 > BRIDGE_MAX_REQ) {
+		printk("STAGE:S7-BRIDGE-BADLINE nibbles=%u overflow=%d\n", nibbles,
+		       (int)bridge_line_overflow);
 		bridge_print("BRIDGE:WRITE-ERR bad-line");
 		return;
 	}

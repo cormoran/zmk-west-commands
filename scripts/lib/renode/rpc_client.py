@@ -177,6 +177,16 @@ class BleRpcBridge:
     # message wants; the head is boot noise).
     DRAIN_TAIL = 32768
 
+    # The host app's uart1 RX is the nRF UARTE's 1-byte interrupt path, and the
+    # emulated UART hands a socket write straight to the guest: a burst outruns
+    # the ISR and characters are simply lost (measured -- a 38-char line arriving
+    # as 35). Trickling the line byte-by-byte keeps the guest ahead of it. Cheap
+    # relative to a BLE round trip, which is seconds.
+    WRITE_BYTE_DELAY = 0.004
+    # Backstop for a byte lost anyway: the host app reports a malformed line
+    # BEFORE writing anything to GATT, so re-sending is always safe.
+    MAX_RESENDS = 3
+
     def __init__(self, host: str = "127.0.0.1", port: int = 3464, connect_timeout: float = 30.0):
         self.host = host
         self.port = port
@@ -185,6 +195,8 @@ class BleRpcBridge:
         self._chunks = bytearray()
         self._drains: list[tuple[str, socket.socket]] = []
         self.drained: dict[str, str] = {}
+        self._last_line = b""
+        self._resends = 0
 
     def attach_drain(self, sock: socket.socket, name: str = "console") -> None:
         """Keep reading (and remembering the tail of) `sock` while this bridge
@@ -238,6 +250,27 @@ class BleRpcBridge:
                 return None
             self._rx.extend(chunk)
 
+    def wait_for_drain(self, name: str, needles, timeout: float) -> bool:
+        """Block until every string in `needles` has appeared on the attached
+        socket `name` (or `timeout` expires), keeping all drains pumped.
+
+        For preconditions a test must meet before its RPCs make sense -- most
+        importantly, that a split link is actually up before asking the central
+        to relay anything, which otherwise comes back as a firmware-level error
+        and reads like a relay bug.
+        """
+        if isinstance(needles, str):
+            needles = [needles]
+        deadline = time.monotonic() + timeout
+        while True:
+            self._pump_drains()
+            buf = self.drained.get(name, "")
+            if all(n in buf for n in needles):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
     # -- RpcSocket-compatible surface ---------------------------------------
 
     def wait_ready(self, timeout: float = 60.0) -> None:
@@ -270,8 +303,14 @@ class BleRpcBridge:
         read_frame(), which is where a write failure surfaces. Waiting for it
         here would risk swallowing a response indication that overtook it.
         """
-        wire = frame(payload)
-        self._sock.sendall(wire.hex().encode("ascii") + b"\n")
+        self._last_line = frame(payload).hex().encode("ascii") + b"\n"
+        self._resends = 0
+        self._write_line()
+
+    def _write_line(self) -> None:
+        for i in range(len(self._last_line)):
+            self._sock.sendall(self._last_line[i : i + 1])
+            time.sleep(self.WRITE_BYTE_DELAY)
 
     def read_frame(self, timeout: float = 10.0) -> bytes | None:
         """Reassemble BRIDGE:CHUNK lines until BRIDGE:EOF and return the decoded
@@ -293,6 +332,15 @@ class BleRpcBridge:
                 if payload is not None:
                     return payload
             elif line.startswith("BRIDGE:WRITE-ERR"):
+                # bad-line (a character lost in the guest's UART RX) and busy
+                # both mean nothing reached the GATT characteristic, so the
+                # request can simply be sent again.
+                retryable = line.endswith("bad-line") or line.endswith("busy")
+                if retryable and self._resends < self.MAX_RESENDS:
+                    self._resends += 1
+                    self._chunks.clear()
+                    self._write_line()
+                    continue
                 raise BridgeError(f"renode-ble-host rejected the request: {line}")
             elif line == "BRIDGE:DISCONNECT":
                 raise BridgeError("the BLE link to the DUT dropped mid-test")
