@@ -14,6 +14,11 @@ west-commands:
       - name: zmk-renode-test
         class: ZMKRenodeTest
         help: Run ZMK Renode emulator tests against a pre-built ELF
+  - file: scripts/zmk_web_e2e.py
+    commands:
+      - name: zmk-web-e2e
+        class: ZMKWebE2E
+        help: Run a web UI's browser tests against ZMK firmware in Renode
   - file: scripts/zmk_ble_test.py
     commands:
       - name: zmk-ble-test

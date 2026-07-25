@@ -612,6 +612,77 @@ def boot_single_real(
 # NRF_USBD_Full model it drives.
 DUAL_CDC_BRIDGE_CS = PLATFORMS_DIR / "models" / "DualCdcAcmBridge.cs"
 
+# The Renode platform template whose USB is the enumerable NRF_USBD_Full model
+# (not the write-only stub), and the bridge name -- hence monitor object prefix
+# -- attach_dual_cdc_bridge uses by default.
+USB_REPL_TEMPLATE = "xiao_nrf52840_usb.repl"
+USB_BRIDGE_NAME = "bridge"
+
+
+def mon_flag(mon: "MonitorConnection", command: str) -> bool | None:
+    """Run a monitor command whose reply is a bare boolean property value
+    (e.g. `sysbus.bridge_cdc0 IsWired`); returns None when no True/False line
+    could be parsed from the (ANSI-colored, echo-prefixed) reply."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", mon.execute(command, settle=0.3))
+    for line in text.splitlines():
+        line = line.strip()
+        if line in ("True", "False"):
+            return line == "True"
+    return None
+
+
+def wire_usb_studio_cdc(
+    session: "RenodeSession",
+    console: "RpcSocket",
+    port_base: int,
+    boot_settle: float = 8.0,
+    wiring_timeout: float = 30.0,
+    bridge_settle: float = 2.0,
+    dut: str = "the DUT",
+) -> tuple[list["RpcSocket"], "RpcSocket", bool]:
+    """Attach the DualCdcAcmBridge USB host to a session booted on the usb
+    platform and hand back the channel carrying ZMK Studio RPC.
+
+    Returns `(cdc_sockets, studio_socket, dual_cdc)`; the caller owns closing
+    every socket in `cdc_sockets` (`studio_socket` is one of them). `console` is
+    the DUT's uart0 terminal, drained while the guest settles.
+
+    Which channel is Studio is auto-detected from the image's real configuration
+    descriptors, so callers need no flag: a standard `studio-rpc-usb-uart` image
+    has ONE CDC function (Studio = cdc0), while an image that also puts its
+    console on USB (`CONFIG_ZMK_USB_LOGGING`, or the xiao_ble board default)
+    enumerates the console CDC FIRST and Studio second (Studio = cdc1,
+    `dual_cdc` True -- cdc0 then carries the boot banner).
+
+    The two waits are load-bearing: the guest must finish its USB bring-up
+    (ENABLE + USBPULLUP) before the host attaches, or the first SETUP is
+    silently lost; and the bridge needs a moment after wiring to finish its
+    control sequence (SET_LINE_CODING / DTR) and arm the device->host pumps.
+    See docs/design/renode-usb-design.md."""
+    assert session.mon is not None
+    mon = session.mon
+
+    deadline = time.monotonic() + boot_settle
+    while time.monotonic() < deadline:
+        drain_text(console._sock, timeout=0.5)
+
+    cdc = list(attach_dual_cdc_bridge(session, port_base + 4, port_base + 5))
+    deadline = time.monotonic() + wiring_timeout
+    while time.monotonic() < deadline:
+        if mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired"):
+            break
+    else:
+        for sock in cdc:
+            sock.close()
+        raise AssertionError(
+            "USB enumeration never wired the first CDC channel "
+            f"(no sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired within {wiring_timeout:.0f}s) "
+            f"-- is {dut} a studio-rpc-usb-uart (USB-CDC) image?"
+        )
+    dual_cdc = bool(mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc1 IsWired"))
+    time.sleep(bridge_settle)
+    return cdc, (cdc[1] if dual_cdc else cdc[0]), dual_cdc
+
 
 def attach_dual_cdc_bridge(
     session: "RenodeSession",

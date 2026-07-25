@@ -464,23 +464,13 @@ def _assert_unlock_burst(studio_pb2, rpc, rpc_timeout: float) -> None:
     )
 
 
-# usb-mode: the DualCdcAcmBridge external name; its two IUART channels are
-# machine-registered as sysbus.<name>_cdc0 / _cdc1 (see
-# renode_harness.attach_dual_cdc_bridge and platforms/models/DualCdcAcmBridge.cs).
-USB_BRIDGE_NAME = "bridge"
-USB_REPL_TEMPLATE = "xiao_nrf52840_usb.repl"
-
-
-def _mon_flag(mon, command: str) -> bool | None:
-    """Run a monitor command whose reply is a bare boolean property value
-    (e.g. `sysbus.bridge_cdc0 IsWired`); returns None when no True/False line
-    could be parsed from the (ANSI-colored, echo-prefixed) reply."""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", mon.execute(command, settle=0.3))
-    for line in text.splitlines():
-        line = line.strip()
-        if line in ("True", "False"):
-            return line == "True"
-    return None
+# usb-mode: the DualCdcAcmBridge external name (its two IUART channels are
+# machine-registered as sysbus.<name>_cdc0 / _cdc1) and the usb platform
+# template. Defined in the harness so `west zmk-web-e2e` shares them; re-exported
+# here for the existing consumers of these names.
+USB_BRIDGE_NAME = renode_harness.USB_BRIDGE_NAME
+USB_REPL_TEMPLATE = renode_harness.USB_REPL_TEMPLATE
+_mon_flag = renode_harness.mon_flag
 
 
 def run_usb_smoke(
@@ -591,36 +581,18 @@ def _run_usb_attempt(
         rtt=True,  # capture the DUT's SEGGER RTT log for the key-input check
     )
     assert session.mon is not None
-    mon = session.mon
     cdc: list = []
     try:
-        # Let the guest finish its USB driver bring-up (ENABLE + USBPULLUP)
-        # before the host attaches -- a SETUP fired before the guest's INTEN is
-        # set would be silently lost (see docs/design/renode-usb-design.md).
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < boot_settle:
-            renode_harness.drain_text(console._sock, timeout=0.5)
-
-        # Two-step attach (create bridge + wire both channel terminals while
-        # paused, THEN attach = start enumeration) so no device output is lost.
-        cdc = list(renode_harness.attach_dual_cdc_bridge(session, port_base + 4, port_base + 5))
-
-        # Wait for enumeration + descriptor parsing to wire the first CDC
-        # channel, then auto-detect whether a second CDC function exists.
-        deadline = time.monotonic() + wiring_timeout
-        while time.monotonic() < deadline:
-            if _mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired"):
-                break
-        else:
-            raise AssertionError(
-                "USB enumeration never wired the first CDC channel "
-                f"(no sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired within {wiring_timeout:.0f}s) "
-                "-- is the ELF a studio-rpc-usb-uart (USB-CDC) image?"
-            )
-        dual_cdc = bool(_mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc1 IsWired"))
-        # Give the bridge a moment to finish its post-wiring control sequence
-        # (SET_LINE_CODING / DTR) and arm the device->host pumps.
-        time.sleep(2.0)
+        # Settle the guest's USB bring-up, attach the host bridge, wait for
+        # enumeration to wire the channels and detect which one is Studio.
+        cdc, studio, dual_cdc = renode_harness.wire_usb_studio_cdc(
+            session,
+            console,
+            port_base,
+            boot_settle=boot_settle,
+            wiring_timeout=wiring_timeout,
+            dut="the ELF",
+        )
 
         if dual_cdc:
             # Both CDC functions present (CONFIG_ZMK_USB_LOGGING image): the
@@ -643,13 +615,11 @@ def _run_usb_attempt(
                     f"never saw the Zephyr boot banner on the console CDC; got:\n{banner}"
                 )
             print("console-CDC boot banner OK", file=sys.stderr)
-            studio = cdc[1]
         else:
             print(
                 "single CDC function found (Studio only; no console CDC to assert)",
                 file=sys.stderr,
             )
-            studio = cdc[0]
         print("CHECK 1/3 connection OK (USB enumerated; Studio CDC wired)", file=sys.stderr)
 
         # CHECK 2/3 key input: inject a keypress on the DUT and confirm it is
@@ -891,7 +861,6 @@ def _run_usb_wired_attempt(
         port_base=port_base,
     )
     assert session.mon is not None
-    mon = session.mon
     cdc: list = []
     try:
         # CHECK 1/3 connection: the central boots (banner on uart0) AND its USB is
@@ -908,29 +877,18 @@ def _run_usb_wired_attempt(
         if "Welcome to ZMK" not in banner:
             raise AssertionError(f"central never saw the ZMK boot banner on uart0; got:\n{banner}")
 
-        # Let the guest finish USB bring-up before the host attaches (a SETUP
-        # fired before the guest's INTEN is set is silently lost), then attach the
-        # USB CDC bridge and wait for enumeration to wire the Studio CDC.
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < boot_settle:
-            renode_harness.drain_text(central_console._sock, timeout=0.5)
-        cdc = list(renode_harness.attach_dual_cdc_bridge(session, port_base + 4, port_base + 5))
-        deadline = time.monotonic() + wiring_timeout
-        while time.monotonic() < deadline:
-            if _mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired"):
-                break
-        else:
-            raise AssertionError(
-                "USB enumeration never wired the first CDC channel "
-                f"(no sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired within {wiring_timeout:.0f}s) "
-                "-- is the central a studio-rpc-usb-uart (USB-CDC) image?"
-            )
-        # console is on uart0 here, so the USB composite is normally a single
-        # Studio CDC; auto-detect anyway (an image that also put console on USB
-        # would enumerate console first, Studio second).
-        dual_cdc = bool(_mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc1 IsWired"))
-        time.sleep(2.0)
-        studio = cdc[1] if dual_cdc else cdc[0]
+        # Settle the guest's USB bring-up, attach the host bridge and wait for
+        # enumeration to wire the Studio CDC. Console is on uart0 here, so the
+        # composite is normally a single Studio CDC (the helper auto-detects an
+        # image that also puts console on USB).
+        cdc, studio, _dual_cdc = renode_harness.wire_usb_studio_cdc(
+            session,
+            central_console,
+            port_base,
+            boot_settle=boot_settle,
+            wiring_timeout=wiring_timeout,
+            dut="the central",
+        )
         print(
             "CHECK 1/3 connection OK (central booted; USB enumerated; wired split link ready)",
             file=sys.stderr,

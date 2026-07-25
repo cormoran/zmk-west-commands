@@ -1,0 +1,138 @@
+name: "ZMK Web E2E"
+description: >-
+  Boot an already-built ZMK firmware ELF in the Renode emulator, expose its ZMK
+  Studio RPC (over the emulated USB CDC) to a browser as a WebSocket plus a
+  `navigator.serial` shim, and run the caller's browser test command against it
+  -- no hardware. This action does NOT build firmware and does NOT build or
+  serve the web UI: the caller does both. See README.md in this directory.
+
+# Unlike the `zmk-renode-test` action, this one is SELF-CONTAINED: it checks out
+# its own repository (at the same ref the caller pinned the action to) and runs
+# the harness from there, so the calling job needs only python3, node and the
+# ELF -- no west workspace, no Zephyr toolchain. A browser test job usually has
+# none of those.
+#
+# Path inputs may be relative; relative paths are resolved against
+# $GITHUB_WORKSPACE *inside the step* (NOT via the ${{ github.workspace }}
+# expression). This matters for container jobs: the expression evaluates to the
+# runner-host path while the checkout is mounted elsewhere inside the container
+# (actions/runner#716).
+inputs:
+  elf-path:
+    description: >-
+      Path to the already-built DUT firmware ELF (relative paths are resolved
+      against $GITHUB_WORKSPACE) -- the exact `studio-rpc-usb-uart` hardware
+      image, i.e. the one you would flash. With `split-link: wired` this is the
+      split CENTRAL half.
+    required: true
+  run:
+    description: >-
+      Shell command that runs the browser tests, e.g. `npx playwright test`.
+      It gets the relay's address in its environment: `ZMK_WEB_E2E_SHIM_URL`
+      (fetch it and install it as a page init script -- it defines
+      navigator.serial), `ZMK_WEB_E2E_URL` and `ZMK_WEB_E2E_WS_URL`. Its exit
+      status is the action's.
+    required: true
+  working-directory:
+    description: "Directory to run `run` in (relative to $GITHUB_WORKSPACE)."
+    required: false
+    default: "."
+  split-link:
+    description: >-
+      How the DUT reaches its peripheral: `none` (not a split, default) or
+      `wired` (a wired split pair whose central answers Studio over USB;
+      requires `peripheral-elf`). A BLE split is not supported here.
+    required: false
+    default: "none"
+  peripheral-elf:
+    description: >-
+      `split-link: wired`: path to the built split PERIPHERAL half's ELF
+      (`elf-path` is the CENTRAL half).
+    required: false
+    default: ""
+  renode-version:
+    description: "Renode portable release version to install."
+    required: false
+    default: "1.16.1"
+  boot-timeout-seconds:
+    description: "`split-link: wired`: seconds to wait for the central's ZMK boot banner."
+    required: false
+    default: "20"
+  wiring-timeout-seconds:
+    description: >-
+      Seconds to wait for USB enumeration to wire the Studio CDC. Raise it on a
+      slow/loaded runner or for a heavy (two-machine) DUT.
+    required: false
+    default: "60"
+  debug:
+    description: "Set to `true` to log every relayed byte burst."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache Renode install
+      uses: actions/cache@v4
+      with:
+        path: ~/.renode
+        key: renode-${{ inputs.renode-version }}-${{ runner.os }}
+
+    # The harness (scripts/lib/renode/) comes from THIS action's repository at
+    # the ref the caller pinned, so the action is usable from a job that has no
+    # west workspace.
+    - name: Checkout the Renode harness
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ github.action_repository }}
+        ref: ${{ github.action_ref }}
+        path: .zmk-web-e2e-harness
+
+    - name: Install Renode
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/.zmk-web-e2e-harness/scripts/lib/renode/install_renode.sh" "${{ inputs.renode-version }}"
+
+    - name: Run web e2e against the DUT in Renode
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        IN_ELF_PATH: ${{ inputs.elf-path }}
+        IN_PERIPHERAL_ELF: ${{ inputs.peripheral-elf }}
+        IN_SPLIT_LINK: ${{ inputs.split-link }}
+        IN_RUN: ${{ inputs.run }}
+        IN_RENODE_VERSION: ${{ inputs.renode-version }}
+        IN_BOOT_TIMEOUT: ${{ inputs.boot-timeout-seconds }}
+        IN_WIRING_TIMEOUT: ${{ inputs.wiring-timeout-seconds }}
+        IN_DEBUG: ${{ inputs.debug }}
+      run: |
+        set -euo pipefail
+        abspath() {
+          case "$1" in
+            /*) echo "$1" ;;
+            *)  echo "$GITHUB_WORKSPACE/$1" ;;
+          esac
+        }
+        elf_path="$(abspath "$IN_ELF_PATH")"
+        if [ ! -f "$elf_path" ]; then
+          echo "::error::elf-path does not exist: $elf_path (this action does not build firmware -- build it in an earlier step; see README.md)"
+          exit 1
+        fi
+
+        args=(--elf "$elf_path" --split-link "$IN_SPLIT_LINK"
+              --renode-version "$IN_RENODE_VERSION"
+              --boot-timeout "$IN_BOOT_TIMEOUT"
+              --wiring-timeout "$IN_WIRING_TIMEOUT")
+        if [ -n "$IN_PERIPHERAL_ELF" ]; then
+          peripheral_elf="$(abspath "$IN_PERIPHERAL_ELF")"
+          if [ ! -f "$peripheral_elf" ]; then
+            echo "::error::peripheral-elf does not exist: $peripheral_elf (this action does not build firmware -- build it in an earlier step)"
+            exit 1
+          fi
+          args+=(--peripheral-elf "$peripheral_elf")
+        fi
+        if [ "$IN_DEBUG" = "true" ]; then
+          args+=(--debug)
+        fi
+
+        python3 "$GITHUB_WORKSPACE/.zmk-web-e2e-harness/scripts/lib/renode/web_serve.py" \
+          "${args[@]}" -- bash -euo pipefail -c "$IN_RUN"

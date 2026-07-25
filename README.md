@@ -29,6 +29,7 @@ extension commands from project manifest (path: zmk-west-commands):
   zmk-test:             Run ZMK unit tests
   zmk-renode-test:      Run ZMK Renode emulator tests against a pre-built ELF
   zmk-ble-test:         Run ZMK module BabbleSim (bsim) BLE tests
+  zmk-web-e2e:          Run a web UI's browser tests against ZMK firmware in Renode
 ...
 # Optionally required to use interactive option
 $ pip install -r <path to zmk-west-commands>/requirements.txt
@@ -40,6 +41,7 @@ $ pip install -r <path to zmk-west-commands>/requirements.txt
 | `west zmk-test` | Run ZMK's `native_sim` unit tests with the environment set up automatically. | [docs/zmk-test.md](docs/zmk-test.md) |
 | `west zmk-renode-test` | Boot a pre-built firmware ELF in the Renode emulator and run boot + Studio smoke tests — no hardware. | [docs/renode-testing.md](docs/renode-testing.md) |
 | `west zmk-ble-test` | Run a module's BabbleSim (bsim) BLE tests — no hardware. | [docs/zmk-ble-test.md](docs/zmk-ble-test.md) |
+| `west zmk-web-e2e` | Run a module's web UI in a real browser against its firmware in Renode — no hardware. | [docs/zmk-web-e2e.md](docs/zmk-web-e2e.md) |
 
 ### west zmk-build
 
@@ -150,6 +152,26 @@ usage: west zmk-ble-test [-h] [-m MODULE] [--auto-accept] [--sim-prefix NAME]
 See **[docs/zmk-ble-test.md](docs/zmk-ble-test.md)** for the test-case directory
 layout, BabbleSim setup, and the Studio-over-BLE host-app DSL.
 
+### west zmk-web-e2e
+
+Run a module's **web UI** — its real build, in a real browser — against its
+**real firmware** in Renode. The command boots the DUT, exposes its ZMK Studio
+RPC (over the emulated USB CDC) as a WebSocket plus a `navigator.serial` shim,
+and runs the given test command against it. Only the browser↔OS serial driver is
+faked; the UI, its transport, the RPC framing and the firmware are all real.
+
+```bash
+# the caller builds both the firmware and the web UI; this command builds neither
+$ west zmk-build <your-zmk-config> -af <your web-e2e artifact>
+$ west zmk-web-e2e --elf build/<artifact>/zephyr/zmk.elf -- npm --prefix web run e2e
+```
+
+The test command gets `ZMK_WEB_E2E_SHIM_URL` in its environment — fetch it and
+install it as a page init script, then drive the app's real Connect button.
+
+See **[docs/zmk-web-e2e.md](docs/zmk-web-e2e.md)** for the shim's permission
+model, choosing the DUT image, and the CI action.
+
 ## GitHub Actions
 
 Thin composite actions wrap the commands above for CI, documented alongside each
@@ -157,6 +179,7 @@ command:
 
 - **`zmk-renode-test`** — see [docs/renode-testing.md § GitHub Action](docs/renode-testing.md#github-action)
 - **`zmk-ble-test`** — see [docs/zmk-ble-test.md § GitHub Action](docs/zmk-ble-test.md#github-action)
+- **`zmk-web-e2e`** — see [docs/zmk-web-e2e.md § GitHub Action](docs/zmk-web-e2e.md#github-action)
 
 ## Development Guide
 
