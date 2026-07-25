@@ -188,6 +188,14 @@ class BleRpcBridge:
     MAX_RESENDS = 3
     # How long wait_ready() spends swallowing S6's own round trip.
     S6_DRAIN_TIMEOUT = 120.0
+    # Zephyr's last words. Seeing any of these on a drained console means that
+    # machine is gone and nothing it was going to do will happen.
+    CRASH_MARKERS = (
+        "ZEPHYR FATAL ERROR",
+        "Kernel oops",
+        "ASSERTION FAIL",
+        "Halting system",
+    )
 
     def __init__(self, host: str = "127.0.0.1", port: int = 3464, connect_timeout: float = 30.0):
         self.host = host
@@ -199,6 +207,7 @@ class BleRpcBridge:
         self.drained: dict[str, str] = {}
         self._last_line = b""
         self._resends = 0
+        self.fail_fast_on_crash = True
 
     def attach_drain(self, sock: socket.socket, name: str = "console") -> None:
         """Keep reading (and remembering the tail of) `sock` while this bridge
@@ -229,6 +238,28 @@ class BleRpcBridge:
                     break
                 text = self.drained[name] + chunk.decode("utf-8", "replace")
                 self.drained[name] = text[-self.DRAIN_TAIL :]
+            self._check_crashed(name)
+
+    def _check_crashed(self, name: str) -> None:
+        """Abort the moment a drained machine dies, instead of waiting out the
+        caller's timeout on a halted CPU.
+
+        The emulated soft link layer intermittently takes a machine down with it
+        (`ASSERTION FAIL ... ull_llcp_remote.c` -> kernel oops -> Halting system)
+        -- a property of the emulated radio, not of the firmware under test. A
+        bad roll should cost seconds so the caller can re-roll a fresh emulation,
+        not the twenty minutes it takes a pairing budget to expire.
+        """
+        if not self.fail_fast_on_crash:
+            return
+        buf = self.drained.get(name, "")
+        for marker in self.CRASH_MARKERS:
+            if marker in buf:
+                self.fail_fast_on_crash = False  # report once, let cleanup run
+                raise BridgeError(
+                    f"{name} crashed ({marker!r}) -- the emulated machine halted. Tail:\n"
+                    f"{buf[-1500:]}"
+                )
 
     # -- line plumbing ------------------------------------------------------
 
