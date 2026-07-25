@@ -64,6 +64,22 @@ def deframe(data: bytes) -> bytes | None:
     return None
 
 
+def connect_socket(host: str, port: int, timeout: float) -> socket.socket:
+    """Connect to a Renode UART terminal socket, retrying until `timeout` (the
+    port does not exist until the .resc's CreateServerSocketTerminal has run)."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            sock = socket.create_connection((host, port), timeout=5.0)
+            sock.settimeout(0.2)
+            return sock
+        except OSError as err:  # Renode may not have opened the port yet
+            last_err = err
+            time.sleep(0.5)
+    raise TimeoutError(f"could not connect to Renode UART {host}:{port}: {last_err}")
+
+
 class RpcSocket:
     """Minimal framed RPC transport over a Renode UART socket."""
 
@@ -75,17 +91,7 @@ class RpcSocket:
         self._connect(connect_timeout)
 
     def _connect(self, timeout: float) -> None:
-        deadline = time.monotonic() + timeout
-        last_err: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                self._sock = socket.create_connection((self.host, self.port), timeout=5.0)
-                self._sock.settimeout(0.2)
-                return
-            except OSError as err:  # Renode may not have opened the port yet
-                last_err = err
-                time.sleep(0.5)
-        raise TimeoutError(f"could not connect to Renode UART {self.host}:{self.port}: {last_err}")
+        self._sock = connect_socket(self.host, self.port, timeout)
 
     def send(self, payload: bytes) -> None:
         assert self._sock is not None
@@ -141,6 +147,163 @@ class RpcSocket:
                 self._sock.close()
             finally:
                 self._sock = None
+
+
+class BridgeError(RuntimeError):
+    """The renode-ble-host RPC bridge refused a request or lost the BLE link."""
+
+
+class BleRpcBridge:
+    """Framed Studio RPC over the renode-ble-host **S7 bridge** (its uart1).
+
+    Interface-compatible with `RpcSocket` (`send()` / `read_frame()` / `close()`),
+    so a module's Renode test drives the same request/response code over emulated
+    BLE that it does over the USB CDC -- the host app is a transparent pipe to the
+    DUT's Studio RPC GATT characteristic. The line protocol is defined by the S7
+    block in renode-ble-host/src/main.c:
+
+        out  "<hex>\\n"             one framed request, written to the RPC char
+        in   "BRIDGE:READY"         subscribed; requests accepted
+             "BRIDGE:WRITE-OK"      | "BRIDGE:WRITE-ERR <reason>"
+             "BRIDGE:CHUNK <hex>"   one response indication, verbatim
+             "BRIDGE:EOF"           an unescaped EOF closed the response frame
+             "BRIDGE:DISCONNECT"    BLE link dropped
+
+    Framing and protobuf stay on this side (frame()/deframe() + studio_pb2), as
+    for every other transport.
+    """
+
+    # Bytes of each drained socket kept for diagnosis (the tail is what a failure
+    # message wants; the head is boot noise).
+    DRAIN_TAIL = 32768
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 3464, connect_timeout: float = 30.0):
+        self.host = host
+        self.port = port
+        self._sock = connect_socket(host, port, connect_timeout)
+        self._rx = bytearray()
+        self._chunks = bytearray()
+        self._drains: list[tuple[str, socket.socket]] = []
+        self.drained: dict[str, str] = {}
+
+    def attach_drain(self, sock: socket.socket, name: str = "console") -> None:
+        """Keep reading (and remembering the tail of) `sock` while this bridge
+        waits for a response.
+
+        LOAD-BEARING for any BLE test that runs longer than a few seconds. A
+        Renode socket terminal stops accepting guest writes once the TCP buffer
+        fills with nobody reading, which stalls the guest's UART -- and the
+        renode-ble-host logs BT_SMP/BT_HCI_CORE at DBG on its console, so it
+        fills quickly. The stalled console starves the host app's BT threads and
+        the DUT eventually drops the link on a supervision timeout, which looks
+        exactly like a firmware bug. Attach every socket the caller is not
+        otherwise reading; the tail is available as `bridge.drained[name]`.
+        """
+        self._drains.append((name, sock))
+        self.drained.setdefault(name, "")
+
+    def _pump_drains(self) -> None:
+        for name, sock in self._drains:
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except (socket.timeout, BlockingIOError):
+                    break
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = self.drained[name] + chunk.decode("utf-8", "replace")
+                self.drained[name] = text[-self.DRAIN_TAIL :]
+
+    # -- line plumbing ------------------------------------------------------
+
+    def _read_line(self, deadline: float) -> str | None:
+        while True:
+            nl = self._rx.find(b"\n")
+            if nl >= 0:
+                line = bytes(self._rx[:nl])
+                del self._rx[: nl + 1]
+                return line.decode("utf-8", "replace").strip()
+            if time.monotonic() >= deadline:
+                return None
+            self._pump_drains()
+            try:
+                chunk = self._sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            self._rx.extend(chunk)
+
+    # -- RpcSocket-compatible surface ---------------------------------------
+
+    def wait_ready(self, timeout: float = 60.0) -> None:
+        """Block until the host app announces BRIDGE:READY, then swallow the S6
+        GetDeviceInfo exchange it kicks off right after subscribing.
+
+        Draining S6 matters: its response carries request_id 1, so a module test
+        that also starts numbering at 1 would otherwise match the wrong frame.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = self._read_line(deadline)
+            if line == "BRIDGE:READY":
+                break
+        else:
+            raise TimeoutError("renode-ble-host never reported BRIDGE:READY")
+        # S6's own round trip lands on this channel too; consume it (best effort
+        # -- a bridge-only host that skipped S6 simply times out here).
+        self._chunks.clear()
+        try:
+            self.read_frame(timeout=max(5.0, deadline - time.monotonic()))
+        except BridgeError:
+            pass
+        self._chunks.clear()
+
+    def send(self, payload: bytes) -> None:
+        """Frame `payload` and hand it to the host app to write to the RPC char.
+
+        Fire-and-forget: the BRIDGE:WRITE-OK acknowledgement is consumed by
+        read_frame(), which is where a write failure surfaces. Waiting for it
+        here would risk swallowing a response indication that overtook it.
+        """
+        wire = frame(payload)
+        self._sock.sendall(wire.hex().encode("ascii") + b"\n")
+
+    def read_frame(self, timeout: float = 10.0) -> bytes | None:
+        """Reassemble BRIDGE:CHUNK lines until BRIDGE:EOF and return the decoded
+        payload, or None on timeout. Raises BridgeError if the host app rejected
+        the request or the BLE link dropped."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = self._read_line(deadline)
+            if line is None:
+                break
+            if line.startswith("BRIDGE:CHUNK "):
+                try:
+                    self._chunks.extend(bytes.fromhex(line[len("BRIDGE:CHUNK ") :]))
+                except ValueError:
+                    continue
+            elif line == "BRIDGE:EOF":
+                payload = deframe(bytes(self._chunks))
+                self._chunks.clear()
+                if payload is not None:
+                    return payload
+            elif line.startswith("BRIDGE:WRITE-ERR"):
+                raise BridgeError(f"renode-ble-host rejected the request: {line}")
+            elif line == "BRIDGE:DISCONNECT":
+                raise BridgeError("the BLE link to the DUT dropped mid-test")
+        return None
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None  # type: ignore[assignment]
 
 
 if __name__ == "__main__":

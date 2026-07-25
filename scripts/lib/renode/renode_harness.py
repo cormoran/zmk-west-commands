@@ -30,7 +30,12 @@ from pathlib import Path
 # don't want to *require* that for rpc_client specifically).
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
-from rpc_client import RpcSocket, frame  # noqa: E402  (re-exported for callers)
+from rpc_client import (  # noqa: E402  (re-exported for callers)
+    BleRpcBridge,
+    BridgeError,
+    RpcSocket,
+    frame,
+)
 
 # This module lives at scripts/lib/renode/renode_harness.py inside
 # zmk-west-commands, with platforms/ (single_real.resc, split_wired.resc, the
@@ -54,6 +59,8 @@ __all__ = [
     "PLATFORMS_DIR",
     "INSTALL_RENODE_SCRIPT",
     "RpcSocket",
+    "BleRpcBridge",
+    "BridgeError",
     "frame",
     "renode_root",
     "find_or_install_renode",
@@ -112,7 +119,15 @@ def raise_global_quantum(session: "RenodeSession", quantum: str) -> None:
     BLE test AFTER it has observed the encrypted link, to run the steady-state
     workload ("fine-then-coarse"). Do NOT call it before pairing -- a coarse
     quantum from boot breaks advertising/pairing entirely (verified: even 0.00003
-    never connects)."""
+    never connects).
+
+    NOT SAFE FOR RPC TRAFFIC. The measurement above covers a single encrypted
+    GATT *read*. The Studio RPC path -- an ATT write plus chunked response
+    indications, i.e. anything driven over the S7 BleRpcBridge -- breaks on the
+    very next request after coarsening: measured on a real xiao_ble Studio image,
+    "0.001" loses the response entirely and "0.0001" makes the DUT reject the
+    write (host reports BRIDGE:WRITE-ERR att). Keep the 10us boot quantum for the
+    whole exchange and budget a handful of round trips instead."""
     assert session.mon is not None
     session.mon.execute(f'emulation SetGlobalQuantum "{quantum}"')
 
@@ -703,6 +718,12 @@ def boot_ble_pair(
     partition is preloaded with erased 0xFF sectors before `start` (as in
     boot_single_real). If `renode_log` is given, Renode's log is written there
     (so a caller can scan it for radio "trimming" warnings).
+
+    The host's S7 RPC bridge (its uart1) is connected too and stashed on
+    `session.host_bridge` as a `BleRpcBridge` -- an RpcSocket-compatible framed
+    transport a module's own test uses to drive ARBITRARY Studio RPCs (including
+    custom subsystems) over the encrypted BLE link. Call its `wait_ready()`
+    first. It is None if the host app predates the bridge (no BRIDGE: output).
     """
     if port_base is None:
         import random
@@ -730,10 +751,13 @@ def boot_ble_pair(
             "d_console": port_base + 1,
             "d_rpc": port_base + 2,
             "h_console": port_base + 3,
+            # +4 is the DUT's RTT terminal, created over the monitor below.
+            "h_bridge": port_base + 5,
         },
         cwd=SKILL_DIR,
     )
     session.dut_rtt = None
+    session.host_bridge = None
     try:
         session.start(boot_wait=boot_wait)
         assert session.mon is not None
@@ -744,6 +768,8 @@ def boot_ble_pair(
         dut_console = session.connect_uart(port_base + 1)
         dut_rpc = session.connect_uart(port_base + 2)
         host_console = session.connect_uart(port_base + 3)
+        # The S7 bridge channel; connect before `go()` so no BRIDGE: line is lost.
+        session.host_bridge = BleRpcBridge(port=port_base + 5)
         # Preload the DUT's erased NVS sectors before the CPUs run. LoadBinary is
         # machine-scoped, so select the DUT first (the resc leaves "host"
         # selected as the last-created machine). The host app keeps keys in RAM
@@ -960,8 +986,12 @@ def boot_ble_split(
     before `start` and stashes the connected socket on `session.peripheral_rtt`.
 
     Returns (session, central_console, peripheral_rtt, host_console); the caller
-    owns cleanup (session.stop() + closing the sockets). Note the second element
-    is the peripheral's RTT socket, not its (USB-CDC-silent) console. Both ZMK
+    owns cleanup (session.stop() + closing the sockets). The host's S7 RPC bridge
+    is stashed on `session.host_bridge` (a `BleRpcBridge`; call `wait_ready()`
+    first) so a module test can drive arbitrary Studio RPCs -- including a custom
+    subsystem call the central relays to the peripheral -- over the BLE link.
+    Note the second element is the peripheral's RTT socket, not its
+    (USB-CDC-silent) console. Both ZMK
     halves' NVS storage partitions are preloaded with erased 0xFF sectors before
     `start`; the host keeps keys in RAM (no NVS). If `renode_log` is given,
     Renode's log is written there (so a caller can scan it for radio "trimming"
@@ -1007,11 +1037,15 @@ def boot_ble_split(
             "c_rpc": port_base + 2,
             "p_console": port_base + 3,
             "h_console": port_base + 4,
+            # +5 / +6 are the peripheral's and central's RTT terminals, created
+            # over the monitor below.
+            "h_bridge": port_base + 7,
         },
         cwd=SKILL_DIR,
     )
     session.peripheral_rtt = None
     session.central_rtt = None
+    session.host_bridge = None
     try:
         session.start(boot_wait=boot_wait)
         assert session.mon is not None
@@ -1029,6 +1063,10 @@ def boot_ble_split(
             session.connect_uart(port_base + 2),  # central uart1 (idle)
             session.connect_uart(port_base + 3),  # peripheral console (silent)
         ]
+        # The host's S7 bridge channel: how a module test drives an arbitrary
+        # Studio RPC into the CENTRAL over BLE (which may relay it on to the
+        # peripheral). Connect before `go()` so no BRIDGE: line is lost.
+        session.host_bridge = BleRpcBridge(port=port_base + 7)
 
         # Set up SEGGER RTT capture on the PERIPHERAL machine (its console is
         # USB-CDC-silent under Renode). The resc has already LoadELF'd all three

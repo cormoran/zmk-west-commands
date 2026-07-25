@@ -33,6 +33,10 @@ $c_console?=3471
 $c_rpc?=3472
 $p_console?=3473
 $h_console?=3474
+# Host uart1 = the S7 RPC bridge channel (see two_machine_ble.resc / the S7 block
+# in renode-ble-host/src/main.c). Over a ble-split this is how a module test
+# drives a custom RPC into the CENTRAL, which may relay it to the peripheral.
+$h_bridge?=3475
 # The split central + peripheral are xiao_ble//zmk images linked at the
 # Adafruit-UF2 bootloader offset (CONFIG_FLASH_LOAD_OFFSET): their reset vector
 # is there, not 0x0, so VectorTableOffset is set after each of their LoadELFs
@@ -83,6 +87,8 @@ connector Connect sysbus.radio wireless
 
 emulation CreateServerSocketTerminal $h_console "host_console" false
 connector Connect sysbus.uart0 host_console
+emulation CreateServerSocketTerminal $h_bridge "host_bridge" false
+connector Connect sysbus.uart1 host_bridge
 
 sysbus LoadELF $host_bin
 

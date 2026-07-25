@@ -25,6 +25,11 @@ $ccm?=@platforms/ccm.repl
 $d_console?=3461
 $d_rpc?=3462
 $h_console?=3463
+# Host uart1 = the S7 RPC bridge channel (renode-ble-host/src/main.c): the
+# harness writes framed Studio requests here as hex lines and reads the response
+# indications back, so a module's own test can drive an ARBITRARY custom-subsystem
+# RPC over emulated BLE (renode_harness.BleRpcBridge).
+$h_bridge?=3464
 # The DUT is a xiao_ble//zmk image linked at the Adafruit-UF2 bootloader offset
 # (CONFIG_FLASH_LOAD_OFFSET): its reset vector is there, not 0x0, so
 # VectorTableOffset is set after its LoadELF (below). The host is a plain
@@ -63,6 +68,8 @@ connector Connect sysbus.radio wireless
 
 emulation CreateServerSocketTerminal $h_console "host_console" false
 connector Connect sysbus.uart0 host_console
+emulation CreateServerSocketTerminal $h_bridge "host_bridge" false
+connector Connect sysbus.uart1 host_bridge
 
 sysbus LoadELF $host_bin
 

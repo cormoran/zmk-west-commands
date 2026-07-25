@@ -319,6 +319,37 @@ wired pair via `renode_harness.boot_split_wired(central_elf, peripheral_elf)`. A
 `ble-split`-mode test builds the three-machine split via
 `renode_harness.boot_ble_split(central_elf, peripheral_elf, host_elf)`.
 
+### Driving your own Studio RPCs over BLE (the host RPC bridge)
+
+`boot_ble_pair` / `boot_ble_split` also connect the host app's **S7 RPC bridge**
+(its uart1) and stash it on `session.host_bridge` as a `BleRpcBridge`. It has the
+same `send()` / `read_frame()` / `close()` surface as the `RpcSocket` the UART and
+USB-CDC transports hand you, so **one** request/response implementation in your
+test covers every mode — including a *custom subsystem* call that the smoke's
+canned `GetDeviceInfo` can never express:
+
+```python
+session, dut_console, dut_rpc, host_console = renode_harness.boot_ble_pair(
+    renode_path, dut_elf, host_elf
+)
+bridge = session.host_bridge
+# LOAD-BEARING: hand the bridge every socket you are not reading yourself, or
+# Renode back-pressures the guest UART and the BLE link dies on a supervision
+# timeout mid-test (which looks exactly like a firmware bug).
+bridge.attach_drain(host_console._sock, "host_console")
+bridge.wait_ready()                    # pairing + subscribe; drains S6's own frame
+renode_harness.raise_global_quantum(session, "0.001")   # only AFTER pairing
+bridge.send(request.SerializeToString())
+response.ParseFromString(bridge.read_frame(timeout=240.0))
+```
+
+Framing and protobuf stay on the Python side exactly as for the other transports;
+the host app only relays bytes to and from the RPC characteristic. Budget
+generously — a BLE round trip is seconds of wall time, so assert a handful of
+round trips rather than a long stream. On failure,
+`bridge.drained["host_console"]` holds the tail of everything drained, which is
+what you want in the assertion message.
+
 ## Observing a real image over SEGGER RTT
 
 PC-symbol sampling proves the image is *alive*, but a silent real image gives no

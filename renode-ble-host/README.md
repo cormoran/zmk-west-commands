@@ -21,6 +21,35 @@ is why the code says "central" where technically accurate.)
 > sides run for real, but nothing here validates cryptography — see the module
 > README's disclaimer.
 
+## The RPC bridge (S7) — how a module drives its *own* RPCs
+
+The stages above are fixed: S6's framed round trip carries a hard-coded
+`GetDeviceInfo`. That is enough for the smoke test but not for a module, whose
+interesting RPC is a **custom subsystem call** with a payload built from its own
+`.proto`. So once the subscription is up, **uart1 becomes a transparent pipe**
+between the Python harness and the DUT's RPC characteristic:
+
+| Direction | Line | Meaning |
+|---|---|---|
+| harness → host | `<hex>` | one already-framed Studio request; written to the RPC char |
+| host → harness | `BRIDGE:READY` | subscribed; requests accepted |
+| | `BRIDGE:WRITE-OK` / `BRIDGE:WRITE-ERR <reason>` | the ATT write's outcome |
+| | `BRIDGE:CHUNK <hex>` | one response indication, verbatim |
+| | `BRIDGE:EOF` | an unescaped `0xAD` closed the response frame |
+| | `BRIDGE:DISCONNECT` | the BLE link dropped |
+
+Framing (`SOF`/`ESC`/`EOF`) and protobuf stay on the **harness** side, exactly as
+for the UART and USB-CDC transports — this app stays protocol-agnostic and
+**modules still copy no C code**. The Python end is
+`renode_harness.BleRpcBridge` (`session.host_bridge`), which is
+interface-compatible with `RpcSocket`; see
+[docs/renode-testing.md](../docs/renode-testing.md#driving-your-own-studio-rpcs-over-ble-the-host-rpc-bridge).
+
+uart1 rather than the console keeps the hex stream clear of the BT stack's log
+output; `app.overlay` enables the node and the two BLE `.resc` platforms bind it
+to a socket. One request is in flight at a time — a second hex line before
+`BRIDGE:WRITE-OK` is rejected with `BRIDGE:WRITE-ERR busy`.
+
 ## Which DUT it connects to
 
 The app connects to the first advertiser whose local name **starts with**
