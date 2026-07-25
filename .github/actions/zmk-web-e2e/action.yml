@@ -80,17 +80,23 @@ runs:
 
     # The harness (scripts/lib/renode/) comes from THIS action's repository at
     # the ref the caller pinned, so the action is usable from a job that has no
-    # west workspace.
-    - name: Checkout the Renode harness
-      uses: actions/checkout@v4
-      with:
-        repository: ${{ github.action_repository }}
-        ref: ${{ github.action_ref }}
-        path: .zmk-web-e2e-harness
+    # west workspace. The runner already checked that repository out whole to
+    # run this action, and $GITHUB_ACTION_PATH points at the action's own
+    # directory inside it -- three levels below the repository root -- so
+    # nothing needs to be fetched again.
+    #
+    # Do NOT reach for `github.action_repository`/`action_ref` + a nested
+    # `actions/checkout` here: inside a composite action those contexts describe
+    # the step's OWN action, so a nested checkout step would resolve them to
+    # actions/checkout@v4 and dutifully check that out instead.
+    - name: Locate the Renode harness
+      id: harness
+      shell: bash
+      run: echo "root=$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)" >> "$GITHUB_OUTPUT"
 
     - name: Install Renode
       shell: bash
-      run: bash "$GITHUB_WORKSPACE/.zmk-web-e2e-harness/scripts/lib/renode/install_renode.sh" "${{ inputs.renode-version }}"
+      run: bash "${{ steps.harness.outputs.root }}/scripts/lib/renode/install_renode.sh" "${{ inputs.renode-version }}"
 
     - name: Run web e2e against the DUT in Renode
       shell: bash
@@ -100,6 +106,7 @@ runs:
         IN_PERIPHERAL_ELF: ${{ inputs.peripheral-elf }}
         IN_SPLIT_LINK: ${{ inputs.split-link }}
         IN_RUN: ${{ inputs.run }}
+        IN_HARNESS: ${{ steps.harness.outputs.root }}
         IN_RENODE_VERSION: ${{ inputs.renode-version }}
         IN_BOOT_TIMEOUT: ${{ inputs.boot-timeout-seconds }}
         IN_WIRING_TIMEOUT: ${{ inputs.wiring-timeout-seconds }}
@@ -134,5 +141,5 @@ runs:
           args+=(--debug)
         fi
 
-        python3 "$GITHUB_WORKSPACE/.zmk-web-e2e-harness/scripts/lib/renode/web_serve.py" \
+        python3 "$IN_HARNESS/scripts/lib/renode/web_serve.py" \
           "${args[@]}" -- bash -euo pipefail -c "$IN_RUN"
