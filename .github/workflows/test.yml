@@ -130,6 +130,24 @@ jobs:
         with:
           mode: usb
           elf-path: build/ble/zephyr/zmk.elf
+      - name: Web e2e action smoke (relay only, no browser)
+        # Exercises the zmk-web-e2e action's own wiring -- harness path
+        # resolution, Renode install, DUT boot, USB CDC, and the relay serving
+        # the navigator.serial shim -- against the SAME image, with no extra
+        # build. The browser half is a consumer's concern (docs/zmk-web-e2e.md);
+        # what breaks silently here is the plumbing, so that is what this
+        # covers. One matrix row is enough: nothing here is zmk-revision
+        # specific.
+        if: ${{ matrix.zmk_revision == 'main' }}
+        uses: ./.github/actions/zmk-web-e2e
+        with:
+          elf-path: build/ble/zephyr/zmk.elf
+          run: >-
+            python3 -c "import os,urllib.request as u;
+            assert u.urlopen(os.environ['ZMK_WEB_E2E_URL']+'/health',timeout=10).read()==b'ok\n';
+            assert os.environ['ZMK_WEB_E2E_WS_URL'] in
+            u.urlopen(os.environ['ZMK_WEB_E2E_SHIM_URL'],timeout=10).read().decode();
+            print('relay OK')"
 
   renode-split:
     runs-on: ubuntu-latest

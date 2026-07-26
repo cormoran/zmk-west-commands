@@ -118,9 +118,9 @@ Build the image you would flash — with two considerations:
 ## GitHub Action
 
 `.github/actions/zmk-web-e2e` wraps this for CI, and is **self-contained**: it
-checks out this repository at the ref you pin and runs the harness from there,
-so the browser-test job needs no west workspace and no Zephyr toolchain — build
-the firmware in one job, run the tests in another. See
+runs the harness out of the action's own checkout (at the ref you pin), so the
+browser-test job needs no west workspace and no Zephyr toolchain — build the
+firmware in one job, run the tests in another. See
 [its README](../.github/actions/zmk-web-e2e/README.md) for inputs and a full
 workflow example.
 

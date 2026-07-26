@@ -21,10 +21,10 @@ See `docs/zmk-web-e2e.md` in this repository for the architecture, and
   carries `ZMK_WEB_E2E_SHIM_URL`; fetch it and install the returned source as a
   page init script before navigating (`page.addInitScript(source)`), then drive
   the app's real Connect button.
-- Unlike `zmk-renode-test`, this action is **self-contained**: it checks out its
-  own repository at the ref you pinned (`@main`) into `.zmk-web-e2e-harness/`
-  and runs the harness from there. The job needs only `python3`, whatever the
-  tests need (node), and the ELF — **no west workspace and no Zephyr
+- Unlike `zmk-renode-test`, this action is **self-contained**: it runs the
+  Renode harness straight out of its own checkout (the copy the runner made to
+  run the action, at the ref you pinned). The job needs only `python3`, whatever
+  the tests need (node), and the ELF — **no west workspace and no Zephyr
   toolchain**, which a browser-test job normally lacks.
 - `~/.renode` is cached, keyed on the Renode version.
 
