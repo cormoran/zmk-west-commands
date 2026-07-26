@@ -1,0 +1,15 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * uart1 carries the S7 RPC bridge: the channel the Renode harness writes framed
+ * Studio requests to and reads response indications back from (see src/main.c's
+ * S7 block). The board dts (nrf52840dk_nrf52840.dts, `arduino_serial: &uart1`)
+ * already gives uart1 its pinctrl and speed -- it is only `disabled`, so enable
+ * it here. Under Renode the pins are irrelevant; what matters is that the
+ * NRF52840_UART at 0x40028000 exists in the platform (xiao_nrf52840_real.repl)
+ * and that two_machine_ble.resc / three_machine_ble.resc connect it to a socket.
+ */
+
+&uart1 {
+	status = "okay";
+};

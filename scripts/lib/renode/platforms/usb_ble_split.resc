@@ -1,0 +1,90 @@
+:name: XIAO nRF52840 usb+ble split -- central Studio over USB CDC + BLE split link
+:description: Two machines on one BLE medium. central = real studio-rpc-usb-uart
+:description: split-CENTRAL image (Studio rides emulated USB CDC; it reaches the
+:description: peripheral over BLE); peripheral = real split-PERIPHERAL image. The
+:description: harness preloads both NVS partitions and calls `start`.
+
+# A WIRELESS split whose CENTRAL answers Studio over USB instead of over BLE.
+#
+#   peripheral --BLE(split, encrypted)--> central --USB CDC--> harness
+#
+# Why this exists: ble-split (three_machine_ble.resc) puts the split link AND
+# the Studio link on one emulated radio, plus a renode-ble-host app, so three
+# CPUs run at the 10us quantum and two LE-SC pairings race each other. It is a
+# dice roll -- the soft link layer regularly asserts (lll.c:891) and takes a
+# machine down. Here the ONLY radio traffic is the split link itself: two CPUs,
+# one pairing, no host app. Studio rides the emulated USB CDC, which is
+# deterministic and already the fastest transport the harness has.
+#
+# So this is the combination to reach for when what you actually want to test is
+# a module's SPLIT RELAY over BLE, rather than its Studio-over-BLE transport.
+# (For the latter, use ble mode -- two_machine_ble.resc.)
+#
+# Composition = two_machine_ble.resc's radio medium + fake CCM, with the CENTRAL
+# machine loaded from the materialized xiao_nrf52840_usb.repl (NRF_USBD_Full,
+# exactly as usb mode) instead of the plain real repl. Both machines still need
+# the FICR/NVMC/QSPI stubs a real flashable image needs, a distinct BLE identity,
+# and the fake CCM (Renode has no AES-CCM -- see models/ccm.py; identity
+# transform, NOT real crypto).
+#
+# This script only wires everything up; renode_harness.boot_usb_ble_split
+# preloads both NVS storage partitions (erased 0xFF), sets up peripheral RTT
+# capture and issues `start` over the monitor after connecting the sockets, then
+# attaches the USB CDC bridge -- so no early boot bytes are lost.
+
+using sysbus
+
+# --- Variables materialized by renode_harness.boot_usb_ble_split ------------
+# $central_platform: the real USB repl (absolute model paths + the central's
+#   FICR BLE identity). $peripheral_platform: the plain real repl with the
+#   peripheral's own identity -- two machines must not share a BLE address.
+# $ccm: the fake-CCM repl with an absolute models/ccm.py path.
+$central_bin?=@central.elf
+$peripheral_bin?=@peripheral.elf
+$central_platform?=@platforms/xiao_nrf52840_usb.repl
+$peripheral_platform?=@platforms/xiao_nrf52840_real.repl
+$ccm?=@platforms/ccm.repl
+$c_console?=3481
+$p_console?=3482
+# Both halves are xiao_ble//zmk images linked at the Adafruit-UF2 bootloader
+# offset (CONFIG_FLASH_LOAD_OFFSET): the reset vector is there, not at 0x0, so
+# VectorTableOffset is set after each LoadELF.
+$vtor?=0x27000
+
+# Shared BLE radio medium (the split link only).
+emulation CreateBLEMedium "wireless"
+
+# BLE inter-machine timing sync. 0.00001 (10us) is LOAD-BEARING: coarser quantum
+# breaks the soft link-layer (advertising/connection never complete). Unlike
+# ble/ble-split this must carry only ONE link between TWO CPUs, which is why it
+# is the most stable of the BLE-split configurations -- but do not coarsen it,
+# and note that raising it later breaks Studio RPC too (see
+# renode_harness.raise_global_quantum).
+emulation SetGlobalQuantum "0.00001"
+
+# ---- central (real split-CENTRAL image: Studio over USB + split GAP-central) --
+mach create "central"
+machine LoadPlatformDescription $central_platform
+machine LoadPlatformDescription $ccm
+connector Connect sysbus.radio wireless
+
+emulation CreateServerSocketTerminal $c_console "central_console" false
+connector Connect sysbus.uart0 central_console
+
+sysbus LoadELF $central_bin
+sysbus.cpu VectorTableOffset $vtor
+
+# ---- peripheral (real ZMK split-PERIPHERAL image) ---------------------------
+mach create "peripheral"
+machine LoadPlatformDescription $peripheral_platform
+machine LoadPlatformDescription $ccm
+connector Connect sysbus.radio wireless
+
+emulation CreateServerSocketTerminal $p_console "peripheral_console" false
+connector Connect sysbus.uart0 peripheral_console
+
+sysbus LoadELF $peripheral_bin
+sysbus.cpu VectorTableOffset $vtor
+
+# The harness sets up SEGGER RTT capture on both halves (their consoles are
+# USB-CDC-silent), preloads both NVS storage partitions and issues `start`.

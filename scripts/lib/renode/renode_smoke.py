@@ -97,15 +97,20 @@ MODE_PRESETS: dict[str, tuple[str, str]] = {
 }
 
 # (host-link, split-link) cells the harness knows how to run. The four presets
-# plus the Studio-less wired split reachable only via the axis flags
-# (--host-link none --split-link wired). Cells not listed here are rejected with
-# an explanatory error (see resolve_links).
+# plus two reachable only via the axis flags. Cells not listed here are rejected
+# with an explanatory error (see resolve_links).
 SUPPORTED_LINKS: set[tuple[str, str]] = {
     ("ble", "none"),
     ("usb", "none"),
     ("usb", "wired"),  # the wired-split preset: wired split + Studio over USB
     ("ble", "ble"),
     ("none", "wired"),  # Studio-less wired split (axis-flags only, no preset)
+    # A BLE split whose central answers Studio over USB. Reach for this instead
+    # of ble-split when the SPLIT RELAY over BLE is what is under test: only the
+    # split link uses the radio, so it is two CPUs and one LE-SC pairing rather
+    # than ble-split's three CPUs, two racing pairings and a host app -- far less
+    # of a dice roll. ble-split remains the way to test Studio-over-BLE itself.
+    ("usb", "ble"),
 }
 
 
@@ -923,6 +928,230 @@ def _run_usb_wired_attempt(
             sock.close()
         peripheral_console.close()
         central_console.close()
+        session.stop()
+
+
+def run_usb_ble_smoke(
+    central_elf: Path,
+    peripheral_elf: Path,
+    renode_path: str,
+    studio_proto_dir: Path,
+    boot_settle: float = 8.0,
+    wiring_timeout: float = 30.0,
+    boot_timeout: float = 60.0,
+    rpc_timeout: float = 30.0,
+    expect_name_nonempty: bool = True,
+    storage_addr: int = renode_harness.STORAGE_ADDR_DEFAULT,
+    storage_size: int = renode_harness.STORAGE_SIZE_DEFAULT,
+    split_link_timeout: float = 300.0,
+    event_timeout: float = 60.0,
+    max_attempts: int = 3,
+) -> None:
+    """usb+ble-split smoke: a WIRELESS split whose CENTRAL answers Studio over
+    the emulated USB CDC (the orthogonal usb host-link x ble split-link cell).
+
+    This is the combination to use when the SPLIT RELAY over BLE is what you
+    want to test. ble-split puts both the split link and the Studio link on one
+    emulated radio plus a host app -- three CPUs, two racing LE-SC pairings, and
+    a soft link layer that regularly asserts and halts a machine. Here the radio
+    carries only the split link (two CPUs, one pairing) and Studio rides the
+    deterministic USB CDC path, so the only genuinely flaky ingredient left is
+    the split pairing itself. Use ble-split when Studio-over-BLE is the point.
+
+    Same three standardized checks as every other mode:
+
+      1. connection -- the central's USB enumerates AND the encrypted split link
+         comes up (the peripheral logs "Security changed ... level 2" on RTT);
+      2. key input -- a keypress injected on the PERIPHERAL is relayed over the
+         BLE split link and processed by the central ("position: 0" on its RTT);
+      3. Studio RPC -- a real framed GetDeviceInfo round trip over the USB CDC.
+
+    Both halves are USB-CDC-console images, so both logs are read over SEGGER RTT
+    (boot_usb_ble_split sets that up). Whole-emulation retries absorb a bad
+    pairing roll, and a halted machine fails the attempt immediately rather than
+    waiting out the budget."""
+    studio_pb2 = renode_harness.load_studio_pb2(studio_proto_dir)
+
+    last_err: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            print(
+                f"--- usb+ble-split smoke attempt {attempt}/{max_attempts} "
+                "(fresh emulation; previous attempt failed) ---",
+                file=sys.stderr,
+            )
+        try:
+            _run_usb_ble_attempt(
+                studio_pb2,
+                central_elf=central_elf,
+                peripheral_elf=peripheral_elf,
+                renode_path=renode_path,
+                boot_settle=boot_settle,
+                wiring_timeout=wiring_timeout,
+                boot_timeout=boot_timeout,
+                rpc_timeout=rpc_timeout,
+                expect_name_nonempty=expect_name_nonempty,
+                storage_addr=storage_addr,
+                storage_size=storage_size,
+                split_link_timeout=split_link_timeout,
+                event_timeout=event_timeout,
+            )
+            if attempt > 1:
+                print(f"usb+ble-split smoke OK on attempt {attempt}", file=sys.stderr)
+            return
+        except (AssertionError, TimeoutError, OSError) as err:
+            last_err = err
+            print(
+                f"usb+ble-split smoke attempt {attempt}/{max_attempts} FAILED: {err!r}",
+                file=sys.stderr,
+            )
+    assert last_err is not None
+    if isinstance(last_err, AssertionError):
+        raise last_err
+    raise AssertionError(repr(last_err))
+
+
+def _wait_for_split_l2(session, rtt_sock, timeout: float, crash_socks=()) -> str:
+    """Block until the peripheral's RTT shows the encrypted (L2) split link,
+    bailing early if any watched machine halts. Returns the buffer read."""
+    deadline = time.monotonic() + timeout
+    buf = ""
+    crash_bufs = {id(s): "" for s in crash_socks}
+    while time.monotonic() < deadline:
+        buf += renode_harness.drain_text(rtt_sock._sock, timeout=0.5)
+        if _split_l2_seen(buf):
+            return buf
+        for sock in crash_socks:
+            crash_bufs[id(sock)] += renode_harness.drain_text(sock._sock, timeout=0.1)
+        for marker in CRASH_MARKERS:
+            if any(marker in b for b in crash_bufs.values()) or marker in buf:
+                raise AssertionError(
+                    f"a machine halted while the split link was coming up ({marker!r}) "
+                    "-- emulated soft-link-layer instability, retry the emulation. Tail:\n"
+                    + "\n".join(buf.splitlines()[-20:])
+                )
+    raise AssertionError(
+        f"the BLE split link never reached L2 within {timeout:.0f}s "
+        f"(expected {SPLIT_L2_NEEDLE!r} + {SPLIT_L2_LEVEL!r} on the peripheral RTT). Tail:\n"
+        + "\n".join(buf.splitlines()[-25:])
+    )
+
+
+def _run_usb_ble_attempt(
+    studio_pb2,
+    central_elf: Path,
+    peripheral_elf: Path,
+    renode_path: str,
+    boot_settle: float,
+    wiring_timeout: float,
+    boot_timeout: float,
+    rpc_timeout: float,
+    expect_name_nonempty: bool,
+    storage_addr: int,
+    storage_size: int,
+    split_link_timeout: float,
+    event_timeout: float,
+) -> None:
+    """One usb+ble-split attempt: boot the pair, attach USB + wait for the
+    encrypted split link, then the relayed keypress and the Studio round trip."""
+    import random
+
+    port_base = random.randint(26000, 40000)
+    print(
+        "booting usb+ble split (central on the NRF_USBD_Full usb platform, "
+        "split link over the emulated radio)...",
+        file=sys.stderr,
+    )
+    session, central_console, peripheral_console = renode_harness.boot_usb_ble_split(
+        renode_path,
+        central_elf=central_elf,
+        peripheral_elf=peripheral_elf,
+        storage_addr=storage_addr,
+        storage_size=storage_size,
+        port_base=port_base,
+    )
+    assert session.mon is not None
+    mon = session.mon
+    cdc: list = []
+    try:
+        # Let the guest finish USB bring-up before the host attaches (a SETUP
+        # fired before the guest's INTEN is set is silently lost). Attaching the
+        # bridge is LOAD-BEARING and must happen BEFORE anything else is expected
+        # of the central: a real USB image busy-waits in USB init until the host
+        # enumerates it, so until then it neither pairs nor scans keys.
+        time.sleep(boot_settle)
+        # `machines` is LOAD-BEARING here: the attach pauses the emulation, and
+        # the monitor's pause is machine-scoped -- freezing only the central
+        # while the peripheral keeps running kills the split link on a
+        # supervision timeout. See attach_dual_cdc_bridge.
+        cdc = list(
+            renode_harness.attach_dual_cdc_bridge(
+                session, port_base + 4, port_base + 5, machines=("central", "peripheral")
+            )
+        )
+        deadline = time.monotonic() + wiring_timeout
+        while time.monotonic() < deadline:
+            if _mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired"):
+                break
+        else:
+            raise AssertionError(
+                "USB enumeration never wired the first CDC channel "
+                f"(no sysbus.{USB_BRIDGE_NAME}_cdc0 IsWired within {wiring_timeout:.0f}s) "
+                "-- is the central a studio-rpc-usb-uart (USB-CDC) image?"
+            )
+        dual_cdc = bool(_mon_flag(mon, f"sysbus.{USB_BRIDGE_NAME}_cdc1 IsWired"))
+        time.sleep(2.0)
+        studio = cdc[1] if dual_cdc else cdc[0]
+
+        # CHECK 1/3 connection: USB is enumerated (above) AND the encrypted split
+        # link is up. Only the second half is a dice roll here -- one pairing on
+        # an otherwise idle radio.
+        print(
+            "waiting for the encrypted BLE split link (peripheral RTT)...",
+            file=sys.stderr,
+        )
+        _wait_for_split_l2(
+            session,
+            session.peripheral_rtt,
+            timeout=split_link_timeout,
+            crash_socks=[s for s in (session.central_rtt,) if s is not None],
+        )
+        print(
+            "CHECK 1/3 connection OK (central USB enumerated; encrypted BLE split link up)",
+            file=sys.stderr,
+        )
+
+        # CHECK 2/3 key input: injected on the PERIPHERAL, relayed over the BLE
+        # split link, processed by the central (its console is USB-CDC-silent, so
+        # the keymap log is read over RTT).
+        _assert_key_processed(
+            session,
+            session.central_rtt,
+            machine="peripheral",
+            source="the peripheral (relayed over the BLE split link)",
+            timeout=event_timeout,
+        )
+
+        # CHECK 3/3 Studio RPC over the central's USB CDC. Two rounds, as the
+        # other USB smokes do (device->host pump re-arm regression guard).
+        print("CHECK 3/3 Studio RPC GetDeviceInfo over USB CDC...", file=sys.stderr)
+        _assert_get_device_info(studio_pb2, studio, rpc_timeout, expect_name_nonempty, rounds=2)
+        print(
+            "usb+ble-split OK (all 3 checks: USB enum + encrypted split link + BLE relay "
+            f"{renode_harness.KEYPRESS_POSITION_MARKER!r} + Studio RPC over USB CDC)",
+            file=sys.stderr,
+        )
+    finally:
+        for sock in cdc:
+            sock.close()
+        for sock in (
+            peripheral_console,
+            central_console,
+            session.peripheral_rtt,
+            session.central_rtt,
+        ):
+            if sock is not None:
+                sock.close()
         session.stop()
 
 

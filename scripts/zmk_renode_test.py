@@ -286,6 +286,8 @@ class ZMKRenodeTest(WestCommand):
                 self._run_split_smoke(args, elf, peripheral_elf, renode_path)
             elif (host, split) == ("usb", "wired"):
                 self._run_usb_wired_smoke(args, elf, peripheral_elf, renode_path)
+            elif (host, split) == ("usb", "ble"):
+                self._run_usb_ble_smoke(args, elf, peripheral_elf, renode_path)
             elif (host, split) == ("usb", "none"):
                 self._run_usb_smoke(args, elf, renode_path)
             else:  # unreachable: resolve_links already gated the supported set
@@ -473,6 +475,44 @@ class ZMKRenodeTest(WestCommand):
         except AssertionError as err:
             log.die(f"usb+wired smoke test FAILED: {err}")
         log.inf("[*] usb+wired smoke test OK")
+
+    def _run_usb_ble_smoke(
+        self, args, central_elf: Path, peripheral_elf: Path, renode_path: str
+    ) -> None:
+        import renode_harness  # noqa: E402
+        import renode_smoke  # noqa: E402
+
+        try:
+            import google.protobuf  # noqa: F401
+        except ImportError:
+            log.die(
+                "the `protobuf` Python package is required for the usb+ble-split Studio RPC "
+                "smoke test -- install it (see requirements-test.txt) or pass --skip-smoke."
+            )
+        proto_dir = self._find_studio_proto_dir(renode_harness)
+
+        kwargs = {}
+        if args.storage_addr is not None:
+            kwargs["storage_addr"] = args.storage_addr
+        if args.storage_size is not None:
+            kwargs["storage_size"] = args.storage_size
+
+        log.inf(
+            "[*] Running usb+ble-split Renode smoke test (wireless split; central Studio RPC "
+            "over the emulated USB CDC + peripheral keypress relayed over the BLE split link)"
+        )
+        try:
+            renode_smoke.run_usb_ble_smoke(
+                central_elf=central_elf,
+                peripheral_elf=peripheral_elf,
+                renode_path=renode_path,
+                studio_proto_dir=proto_dir,
+                boot_timeout=args.boot_timeout,
+                **kwargs,
+            )
+        except AssertionError as err:
+            log.die(f"usb+ble-split smoke test FAILED: {err}")
+        log.inf("[*] usb+ble-split smoke test OK")
 
     def _run_split_smoke(
         self, args, central_elf: Path, peripheral_elf: Path, renode_path: str

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 # rpc_client.py lives next to this file regardless of caller's sys.path
@@ -30,7 +31,12 @@ from pathlib import Path
 # don't want to *require* that for rpc_client specifically).
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
-from rpc_client import RpcSocket, frame  # noqa: E402  (re-exported for callers)
+from rpc_client import (  # noqa: E402  (re-exported for callers)
+    BleRpcBridge,
+    BridgeError,
+    RpcSocket,
+    frame,
+)
 
 # This module lives at scripts/lib/renode/renode_harness.py inside
 # zmk-west-commands, with platforms/ (single_real.resc, split_wired.resc, the
@@ -54,6 +60,8 @@ __all__ = [
     "PLATFORMS_DIR",
     "INSTALL_RENODE_SCRIPT",
     "RpcSocket",
+    "BleRpcBridge",
+    "BridgeError",
     "frame",
     "renode_root",
     "find_or_install_renode",
@@ -70,6 +78,7 @@ __all__ = [
     "boot_split_wired",
     "boot_usb_wired_split",
     "boot_ble_split",
+    "boot_usb_ble_split",
     "STORAGE_ADDR_DEFAULT",
     "STORAGE_SIZE_DEFAULT",
     "DEFAULT_DEVICE_ADDR",
@@ -112,7 +121,15 @@ def raise_global_quantum(session: "RenodeSession", quantum: str) -> None:
     BLE test AFTER it has observed the encrypted link, to run the steady-state
     workload ("fine-then-coarse"). Do NOT call it before pairing -- a coarse
     quantum from boot breaks advertising/pairing entirely (verified: even 0.00003
-    never connects)."""
+    never connects).
+
+    NOT SAFE FOR RPC TRAFFIC. The measurement above covers a single encrypted
+    GATT *read*. The Studio RPC path -- an ATT write plus chunked response
+    indications, i.e. anything driven over the S7 BleRpcBridge -- breaks on the
+    very next request after coarsening: measured on a real xiao_ble Studio image,
+    "0.001" loses the response entirely and "0.0001" makes the DUT reject the
+    write (host reports BRIDGE:WRITE-ERR att). Keep the 10us boot quantum for the
+    whole exchange and budget a handful of round trips instead."""
     assert session.mon is not None
     session.mon.execute(f'emulation SetGlobalQuantum "{quantum}"')
 
@@ -689,6 +706,7 @@ def attach_dual_cdc_bridge(
     cdc0_port: int,
     cdc1_port: int,
     name: str = "bridge",
+    machines: Sequence[str] | None = None,
 ) -> tuple["RpcSocket", "RpcSocket"]:
     """Attach the DualCdcAcmBridge USB host to a session booted with the
     NRF_USBD_Full usb platform (boot_single_real(...,
@@ -706,9 +724,21 @@ def attach_dual_cdc_bridge(
     output (e.g. the boot banner buffered in the console CDC's ring buffer)
     would race the terminal hookup and could be lost. Call this only after
     the guest has settled its USB init (a few seconds after session.go());
-    the caller owns the returned sockets' cleanup."""
+    the caller owns the returned sockets' cleanup.
+
+    `machines` names EVERY machine in the emulation, with the USB one FIRST, and
+    is required whenever there is more than one. The monitor's `pause`/`start`
+    are machine-scoped, so on a multi-machine setup this function would otherwise
+    freeze only the USB machine while the others keep running. Over a UART hub
+    that is invisible; over a BLE medium it is fatal -- the frozen half misses
+    every connection event and the link dies of supervision timeout (reason 0x08)
+    seconds later, which reads like a split-link bug. Measured on usb+ble-split:
+    the link survives indefinitely without the attach and always died with it,
+    until the pause was made to cover both machines."""
     assert session.mon is not None
     mon = session.mon
+    usb_machine = machines[0] if machines else None
+    others = list(machines[1:]) if machines else []
 
     def wait_paused(expected: str, reissue: str | None = None, timeout: float = 30.0) -> None:
         # `pause`/`start` return before the state change completes on a busy
@@ -723,9 +753,20 @@ def attach_dual_cdc_bridge(
                 mon.execute(reissue)
         raise TimeoutError(f"emulation never reached IsPaused={expected}")
 
+    def set_state(machine: str | None, command: str, expected: str) -> None:
+        if machine is not None:
+            mon.execute(f'mach set "{machine}"')
+        mon.execute(command)
+        wait_paused(expected, reissue=command if command == "start" else None)
+
     mon.execute(f"include @{DUAL_CDC_BRIDGE_CS}", settle=2.0)
-    mon.execute("pause")
-    wait_paused("True")
+    # Freeze the peers FIRST and thaw them LAST, so no other machine ever runs
+    # while the USB one is stopped (see the docstring: a BLE peer that keeps
+    # running drops the link on a supervision timeout).
+    for machine in others:
+        set_state(machine, "pause", "True")
+    set_state(usb_machine, "pause", "True")
+
     mon.execute(f'sysbus.usbd CreateDualCdcAcmBridge "{name}"')
     sockets = []
     for i, port in enumerate((cdc0_port, cdc1_port)):
@@ -733,8 +774,14 @@ def attach_dual_cdc_bridge(
         mon.execute(f"connector Connect sysbus.{name}_cdc{i} {name}_cdc{i}_term")
         sockets.append(session.connect_uart(port))
     mon.execute(f'sysbus.usbd AttachDualCdcAcmBridge "{name}"')
-    mon.execute("start")
-    wait_paused("False", reissue="start")
+
+    set_state(usb_machine, "start", "False")
+    for machine in others:
+        set_state(machine, "start", "False")
+    # Leave the USB machine selected: callers poll `sysbus.<name>_cdcN IsWired`
+    # straight after, and that is machine-scoped too.
+    if usb_machine is not None:
+        mon.execute(f'mach set "{usb_machine}"')
     return sockets[0], sockets[1]
 
 
@@ -774,6 +821,12 @@ def boot_ble_pair(
     partition is preloaded with erased 0xFF sectors before `start` (as in
     boot_single_real). If `renode_log` is given, Renode's log is written there
     (so a caller can scan it for radio "trimming" warnings).
+
+    The host's S7 RPC bridge (its uart1) is connected too and stashed on
+    `session.host_bridge` as a `BleRpcBridge` -- an RpcSocket-compatible framed
+    transport a module's own test uses to drive ARBITRARY Studio RPCs (including
+    custom subsystems) over the encrypted BLE link. Call its `wait_ready()`
+    first. It is None if the host app predates the bridge (no BRIDGE: output).
     """
     if port_base is None:
         import random
@@ -801,10 +854,13 @@ def boot_ble_pair(
             "d_console": port_base + 1,
             "d_rpc": port_base + 2,
             "h_console": port_base + 3,
+            # +4 is the DUT's RTT terminal, created over the monitor below.
+            "h_bridge": port_base + 5,
         },
         cwd=SKILL_DIR,
     )
     session.dut_rtt = None
+    session.host_bridge = None
     try:
         session.start(boot_wait=boot_wait)
         assert session.mon is not None
@@ -815,6 +871,8 @@ def boot_ble_pair(
         dut_console = session.connect_uart(port_base + 1)
         dut_rpc = session.connect_uart(port_base + 2)
         host_console = session.connect_uart(port_base + 3)
+        # The S7 bridge channel; connect before `go()` so no BRIDGE: line is lost.
+        session.host_bridge = BleRpcBridge(port=port_base + 5)
         # Preload the DUT's erased NVS sectors before the CPUs run. LoadBinary is
         # machine-scoped, so select the DUT first (the resc leaves "host"
         # selected as the last-created machine). The host app keeps keys in RAM
@@ -1031,8 +1089,12 @@ def boot_ble_split(
     before `start` and stashes the connected socket on `session.peripheral_rtt`.
 
     Returns (session, central_console, peripheral_rtt, host_console); the caller
-    owns cleanup (session.stop() + closing the sockets). Note the second element
-    is the peripheral's RTT socket, not its (USB-CDC-silent) console. Both ZMK
+    owns cleanup (session.stop() + closing the sockets). The host's S7 RPC bridge
+    is stashed on `session.host_bridge` (a `BleRpcBridge`; call `wait_ready()`
+    first) so a module test can drive arbitrary Studio RPCs -- including a custom
+    subsystem call the central relays to the peripheral -- over the BLE link.
+    Note the second element is the peripheral's RTT socket, not its
+    (USB-CDC-silent) console. Both ZMK
     halves' NVS storage partitions are preloaded with erased 0xFF sectors before
     `start`; the host keeps keys in RAM (no NVS). If `renode_log` is given,
     Renode's log is written there (so a caller can scan it for radio "trimming"
@@ -1078,11 +1140,15 @@ def boot_ble_split(
             "c_rpc": port_base + 2,
             "p_console": port_base + 3,
             "h_console": port_base + 4,
+            # +5 / +6 are the peripheral's and central's RTT terminals, created
+            # over the monitor below.
+            "h_bridge": port_base + 7,
         },
         cwd=SKILL_DIR,
     )
     session.peripheral_rtt = None
     session.central_rtt = None
+    session.host_bridge = None
     try:
         session.start(boot_wait=boot_wait)
         assert session.mon is not None
@@ -1100,6 +1166,10 @@ def boot_ble_split(
             session.connect_uart(port_base + 2),  # central uart1 (idle)
             session.connect_uart(port_base + 3),  # peripheral console (silent)
         ]
+        # The host's S7 bridge channel: how a module test drives an arbitrary
+        # Studio RPC into the CENTRAL over BLE (which may relay it on to the
+        # peripheral). Connect before `go()` so no BRIDGE: line is lost.
+        session.host_bridge = BleRpcBridge(port=port_base + 7)
 
         # Set up SEGGER RTT capture on the PERIPHERAL machine (its console is
         # USB-CDC-silent under Renode). The resc has already LoadELF'd all three
@@ -1142,3 +1212,116 @@ def boot_ble_split(
             except OSError:
                 pass
     return session, central_console, session.peripheral_rtt, host_console
+
+
+# --------------------------------------------------------------------------
+# Convenience: boot a WIRELESS split whose CENTRAL answers Studio over USB
+# (platforms/usb_ble_split.resc). Two real images on one BLE medium, no host app.
+# --------------------------------------------------------------------------
+
+
+def boot_usb_ble_split(
+    renode_path: str,
+    central_elf: Path,
+    peripheral_elf: Path,
+    storage_addr: int = STORAGE_ADDR_DEFAULT,
+    storage_size: int = STORAGE_SIZE_DEFAULT,
+    boot_wait: float = 4.0,
+    port_base: int | None = None,
+    renode_log: Path | None = None,
+) -> tuple["RenodeSession", "RpcSocket", "RpcSocket"]:
+    """Boot a BLE split pair whose central speaks Studio over the emulated USB
+    CDC, using platforms/usb_ble_split.resc.
+
+        peripheral --BLE(split, encrypted)--> central --USB CDC--> caller
+
+    The point of this combination is to test a SPLIT RELAY over BLE without
+    paying for ble-split's instability: the only radio traffic is the split link
+    itself, so it is two CPUs and one LE-SC pairing rather than three CPUs, two
+    racing pairings and a host app. Studio RPC then rides the deterministic USB
+    CDC path (attach it with `attach_dual_cdc_bridge` once the guest's USB init
+    has settled, exactly as in usb / usb+wired mode). Use `boot_ble_pair` instead
+    when the Studio-over-BLE *transport* is itself what you want to exercise.
+
+    `central_elf` is a real ZMK split-CENTRAL image built with the
+    `studio-rpc-usb-uart` snippet; `peripheral_elf` is the real split-PERIPHERAL
+    image. Both boot on the USBD/QSPI/FICR/NVMC-stub real platform (the central
+    on the *usb* variant, with the NRF_USBD_Full model), each with a distinct
+    FICR BLE identity, plus the fake AES-CCM peripheral in both so the encrypted
+    split link can come up (identity transform, NOT real crypto -- models/ccm.py).
+
+    Both consoles are USB-CDC-silent under Renode, so SEGGER RTT capture is set
+    up on each and stashed on `session.central_rtt` / `session.peripheral_rtt`
+    (a no-op on a non-RTT build). Returns (session, central_console,
+    peripheral_console); the caller owns cleanup. Both NVS storage partitions are
+    preloaded with erased 0xFF sectors before `start`.
+    """
+    if port_base is None:
+        import random
+
+        port_base = random.randint(26000, 40000)
+
+    central_ficr = _materialize_ficr(device_addr_for_machine(0))
+    peripheral_ficr = _materialize_ficr(device_addr_for_machine(1))
+    central_repl = _materialize_real_repl(central_ficr, template_name="xiao_nrf52840_usb.repl")
+    peripheral_repl = _materialize_real_repl(peripheral_ficr)
+    ccm_repl = _materialize_ccm_repl()
+    ff_path = _write_ff_binary(storage_size)
+    tmps = [central_ficr, peripheral_ficr, central_repl, peripheral_repl, ccm_repl, ff_path]
+
+    session = RenodeSession(
+        renode_path,
+        PLATFORMS_DIR / "usb_ble_split.resc",
+        monitor_port=port_base,
+        variables={
+            "central_bin": f"@{central_elf}",
+            "peripheral_bin": f"@{peripheral_elf}",
+            "central_platform": f"@{central_repl}",
+            "peripheral_platform": f"@{peripheral_repl}",
+            "ccm": f"@{ccm_repl}",
+            "c_console": port_base + 1,
+            "p_console": port_base + 2,
+            # +4 / +5 are the USB CDC bridge channels the caller attaches later
+            # (attach_dual_cdc_bridge), matching boot_single_real's convention.
+        },
+        cwd=SKILL_DIR,
+    )
+    session.central_rtt = None
+    session.peripheral_rtt = None
+    try:
+        session.start(boot_wait=boot_wait)
+        assert session.mon is not None
+        if renode_log is not None:
+            session.mon.execute(f"logFile @{renode_log}")
+        central_console = session.connect_uart(port_base + 1)
+        peripheral_console = session.connect_uart(port_base + 2)
+
+        # RTT capture on both halves: neither console says anything under Renode
+        # (both are real USB-CDC-console images), so the split link's "Security
+        # changed ... level 2" and any relayed keymap logs are only visible here.
+        for mach, attr, port, term in (
+            ("central", "central_rtt", port_base + 6, "crtt_term"),
+            ("peripheral", "peripheral_rtt", port_base + 7, "prtt_term"),
+        ):
+            session.mon.execute(f'mach set "{mach}"')
+            session.mon.execute(f"include @{SEGGER_RTT_HELPER}")
+            session.mon.execute('machine CreateVirtualConsole "segger_rtt"')
+            session.mon.execute("setup_segger_rtt_wskip sysbus.segger_rtt")
+            session.mon.execute(f'emulation CreateServerSocketTerminal {port} "{term}" false')
+            session.mon.execute("connector Connect sysbus.segger_rtt " + term)
+            setattr(session, attr, session.connect_uart(port))
+
+        for mach in ("central", "peripheral"):
+            session.mon.execute(f'mach set "{mach}"')
+            session.mon.execute(f"sysbus LoadBinary @{ff_path} {hex(storage_addr)}")
+        # attach_dual_cdc_bridge is machine-scoped and expects the USB machine
+        # selected; leave the central current for the caller.
+        session.mon.execute('mach set "central"')
+        session.go()
+    finally:
+        for tmp in tmps:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return session, central_console, peripheral_console
