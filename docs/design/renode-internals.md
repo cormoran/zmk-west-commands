@@ -22,7 +22,7 @@ below).
 
 Renode's stock nRF52840 has no USBD/QSPI/FICR/NVMC models, so a real image would
 hang or oops on it. The `scripts/lib/renode/platforms/xiao_nrf52840_real.repl`
-platform adds five things (see that file and
+platform adds the following (see that file and
 `scripts/lib/renode/platforms/models/`):
 
 1. **QSPI stub** (`0x40029000`) — completes the `nrfx_qspi` busy-wait on
@@ -49,6 +49,29 @@ platform adds five things (see that file and
    `nvs_mount` fails `-EDEADLK`). Defaults to the **xiao_ble**
    `storage_partition` (`0xec000`, size `0x8000`); override with
    `--storage-addr`/`--storage-size` for other boards.
+
+### Battery sampling and watchdog resets
+
+All three XIAO platforms include `models/NRF52840_BatterySaadc.cs` at
+`0x40007000`. It models the single-channel battery divider's calibration,
+16-bit EasyDMA transfer and END interrupt (NVIC IRQ 7). The input is a
+synthetic mid-scale value at the selected resolution. Use it to test completion
+and queue progress. Actual voltage, multi-channel scans, analog timing and PPI
+are outside this model's scope.
+
+On [DYA2](https://github.com/cormoran/dya-studio/pull/378), a missing
+SAADC left the low-priority queue in
+`zmk_battery_update → bvd_sample_fetch → adc_context_wait_for_completion`.
+The watchdog feed was queued behind that read. After ten virtual seconds the
+central reset into empty bootloader flash, leaving PC and VTOR zero. USB
+enumeration could fail or an established connection could disappear. A
+longer host timeout cannot unblock a missing interrupt.
+
+To check a new platform, inspect RESULT.AMOUNT (`0x40007634`) after a
+conversion and check that the queue resumes with freeze detection enabled.
+The ISR clears EVENTS_END, so a later zero there alone is inconclusive.
+Run `python3 tests/saadc_smoke.py /path/to/renode` from the repository root
+to check DMA, IRQ routing and acknowledgement without a firmware build.
 
 ## Per-machine BLE identity (multi-machine)
 

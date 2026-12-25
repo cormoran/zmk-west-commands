@@ -1,16 +1,8 @@
 // XIAO nRF52840 platform description for Renode.
 //
-// The XIAO nRF52840 is, from Renode's point of view, bare nRF52840 silicon:
-// it adds no extra on-die peripherals Renode needs to model beyond what
-// Renode's own bundled `platforms/cpus/nrf52840.repl` already provides (this
-// file is a checked-in copy of that description, from Renode 1.16.1, so the
-// test rig does not depend on the exact install layout/version of whatever
-// Renode happens to be on $PATH). Board-level XIAO specifics (LEDs on
-// gpio0 6/26/30, the QSPI flash, pin header routing) are not needed for
-// booting ZMK / driving Studio RPC or wired split over UART, so they are not
-// modeled here — only the SoC peripherals ZMK's Zephyr build touches at
-// boot (CPU, NVIC, UART0/UART1, RTCs, GPIO, radio, flash/RAM, clock, RNG,
-// ECB, PPI, EGUs, timers) are included, matching Renode's own nrf52840.repl.
+// Based on Renode 1.16.1 platforms/cpus/nrf52840.repl, plus a minimal
+// SAADC for the battery divider. The harness launches Renode with the
+// parent of platforms/ as its working directory for model includes.
 //
 // UART note: uart0 (0x40002000) and uart1 (0x40028000) below map 1:1 to
 // Zephyr's `uart0`/`uart1` devicetree nodes for this SoC — no relabeling
@@ -31,6 +23,12 @@ uart0: UART.NRF52840_UART @ sysbus 0x40002000
 uart1: UART.NRF52840_UART @ sysbus 0x40028000
     easyDMA: true
     -> nvic@40
+
+// Zephyr's battery work blocks its queue until the SAADC signals END.
+saadc: Analog.NRF52840_BatterySaadc @ sysbus 0x40007000
+    preinit:
+        include @platforms/models/NRF52840_BatterySaadc.cs
+    -> nvic@7
 
 rtc0: Timers.NRF52840_RTC @ sysbus 0x4000B000
     numberOfEvents: 3

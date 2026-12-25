@@ -122,6 +122,9 @@ jobs:
         with:
           elf-path: build/ble/zephyr/zmk.elf
           host-elf: build/ble-host/zephyr/zephyr.elf
+      - name: Check battery SAADC on all XIAO platforms
+        if: matrix.zmk_revision == 'main'
+        run: python3 tests/saadc_smoke.py "$(bash scripts/lib/renode/install_renode.sh)"
       - name: Renode usb-mode smoke test (same real image as ble mode)
         # usb mode runs the EXACT artifact the ble smoke just ran -- no extra
         # firmware build -- and asserts a Studio GetDeviceInfo round trip over
