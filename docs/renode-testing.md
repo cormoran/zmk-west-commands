@@ -460,6 +460,7 @@ protos, so it needs the python `protobuf` runtime and the `protoc` compiler:
 
 | Symptom (on stderr / in the smoke output) | Likely cause / fix |
 |---|---|
+| Battery-enabled image resets near the watchdog deadline, possibly during USB enumeration | Check for a low-priority queue blocked on ADC completion. See [battery sampling and watchdog resets](design/renode-internals.md#battery-sampling-and-watchdog-resets) before increasing timeouts. |
 | usb: `USB enumeration never wired the first CDC channel` | the ELF is not a USB-CDC (`studio-rpc-usb-uart`) image, or the guest's USB init lost the race on a heavily-loaded host (the smoke already retried a whole fresh emulation once — re-run when the host is quieter). |
 | usb: `no Studio RPC response frame received` | the composite's CDC mapping surprised the auto-detect (check the smoke's `N CDC functions found` line: with two CDCs the console is FIRST, Studio SECOND) or the image doesn't enable `CONFIG_ZMK_STUDIO`. |
 | ble liveness: `CPU parked in a fatal frame -- image faulted` | Zephyr fatal (often FICR/NVS). For a non-xiao_ble board, set `--storage-addr`/`--storage-size` to that board's `storage_partition`. Use `--rtt` to see the real fatal reason. |

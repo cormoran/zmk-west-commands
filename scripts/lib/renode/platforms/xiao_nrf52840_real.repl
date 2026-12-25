@@ -31,6 +31,12 @@ uart1: UART.NRF52840_UART @ sysbus 0x40028000
     easyDMA: true
     -> nvic@40
 
+// Zephyr's battery work blocks its queue until the SAADC signals END.
+saadc: Analog.NRF52840_BatterySaadc @ sysbus 0x40007000
+    preinit:
+        include @platforms/models/NRF52840_BatterySaadc.cs
+    -> nvic@7
+
 rtc0: Timers.NRF52840_RTC @ sysbus 0x4000B000
     numberOfEvents: 3
     -> nvic@11
